@@ -92,6 +92,13 @@
                 self.model.set('curr_zoom', event.target.value);
             });
 
+            // Mouse wheel zoom. Must be non-passive so we can preventDefault()
+            this.$main[0].addEventListener("wheel", (event) => {
+                this.handleWheelZoom(event);
+            }, {passive: false});
+
+            this.setupRightButtonPan();
+
             if (APP_SERVED_BY_OMERO) {
                 // enable export (script is available)
                 if (EXPORT_ENABLED) {
@@ -821,6 +828,123 @@
 
             // Show zoom level in UI
             $("#zoom_input").val(curr_zoom);
+        },
+
+        // The right mouse button is reserved for panning <main>.
+        // A capture-phase listener on document swallows right-button mousedown before
+        // any other handler (selection, Raphael drags, modals) can see it, so those
+        // handlers never start a drag. The native context menu is only suppressed in <main>.
+        setupRightButtonPan: function() {
+            var self = this,
+                main = this.$main[0],
+                blocked = "#cropModal svg, #cropModal img, #roiModal svg, #roiModal img",
+                pan = null;
+
+            var stopPan = function() {
+                if (!pan) return;
+                pan = null;
+                main.style.cursor = "";
+            };
+
+            document.addEventListener("mousedown", function(event) {
+                if (event.button !== 2) return;
+                var inMain = main.contains(event.target);
+                if (!inMain && !event.target.closest(blocked)) return;
+                event.stopPropagation();
+                if (!inMain || self.modal_visible()) return;
+
+                // Ignore the scrollbars of <main>
+                var rect = main.getBoundingClientRect(),
+                    x = event.clientX - rect.left - main.clientLeft,
+                    y = event.clientY - rect.top - main.clientTop;
+                if (x < 0 || y < 0 || x >= main.clientWidth || y >= main.clientHeight) return;
+
+                event.preventDefault();
+                pan = {x: event.clientX, y: event.clientY,
+                       left: main.scrollLeft, top: main.scrollTop};
+                main.style.cursor = "grabbing";
+            }, true);
+
+            // Right-button mouseup must not reach handlers either (e.g. the viewport
+            // image handler would apply a stale drag offset on any mouseup)
+            document.addEventListener("mouseup", function(event) {
+                if (event.button !== 2) return;
+                if (main.contains(event.target) || event.target.closest(blocked)) {
+                    event.stopPropagation();
+                }
+                stopPan();
+            }, true);
+
+            window.addEventListener("mousemove", function(event) {
+                if (!pan) return;
+                if (!(event.buttons & 2)) {
+                    // button released outside the window
+                    stopPan();
+                    return;
+                }
+                main.scrollLeft = pan.left - (event.clientX - pan.x);
+                main.scrollTop = pan.top - (event.clientY - pan.y);
+            });
+            window.addEventListener("blur", stopPan);
+
+            main.addEventListener("contextmenu", function(event) {
+                event.preventDefault();
+            });
+        },
+
+        // Zoom per wheel pixel (exponential). Override in the browser console with
+        // localStorage.setItem('figure.wheelZoomSensitivity', '0.0005')
+        getWheelZoomSensitivity: function() {
+            var s = parseFloat(localStorage.getItem('figure.wheelZoomSensitivity'));
+            return s > 0 ? s : 0.001;
+        },
+
+        // Ctrl/Cmd+wheel zooms the canvas, keeping the paper point under the cursor fixed
+        // (replacing browser page zoom over <main>). Plain and Shift+wheel scroll natively.
+        handleWheelZoom: function(event) {
+            // No wheel input at all while a mouse button is held
+            if (event.buttons) {
+                event.preventDefault();
+                return;
+            }
+            if (!(event.ctrlKey || event.metaKey) || event.altKey || this.modal_visible()) return;
+
+            // Ignore the scrollbars of <main>
+            var main = this.$main[0],
+                rect = main.getBoundingClientRect(),
+                x = event.clientX - rect.left - main.clientLeft,
+                y = event.clientY - rect.top - main.clientTop;
+            if (x < 0 || y < 0 || x >= main.clientWidth || y >= main.clientHeight) return;
+
+            event.preventDefault();
+
+            // Normalise line/page delta modes to pixels
+            var dy = event.deltaY;
+            if (event.deltaMode === 1) dy *= 33;
+            if (event.deltaMode === 2) dy *= 400;
+            if (!dy) return;
+
+            var old_zoom = Number(this.model.get('curr_zoom')),
+                new_zoom = Math.round(old_zoom * Math.exp(-dy * this.getWheelZoomSensitivity()));
+            // always move at least 1% so small steps are not lost to rounding
+            if (new_zoom === old_zoom) new_zoom = old_zoom + (dy < 0 ? 1 : -1);
+            var slider = $("#zoom_slider");
+            new_zoom = Math.min(Number(slider.attr('max')), Math.max(Number(slider.attr('min')), new_zoom));
+            if (new_zoom === old_zoom) return;
+
+            // Canvas-wrapper coordinates (unzoomed) under the cursor
+            var wo = this.$canvas_wrapper.offset(),
+                px = (event.pageX - wo.left) / (old_zoom * 0.01),
+                py = (event.pageY - wo.top) / (old_zoom * 0.01);
+
+            this.model.set('curr_zoom', new_zoom);
+            slider.val(new_zoom);
+
+            // renderZoom() re-centres the viewport (animate with 0 speed is
+            // synchronous), so now shift scroll to put the point back under the cursor
+            wo = this.$canvas_wrapper.offset();
+            main.scrollLeft += (wo.left + px * new_zoom * 0.01) - event.pageX;
+            main.scrollTop += (wo.top + py * new_zoom * 0.01) - event.pageY;
         },
 
         // Centre the viewport on the middle of the paper
